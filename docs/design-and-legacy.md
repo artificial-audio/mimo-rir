@@ -49,6 +49,16 @@ This is a frequency-domain periodic exponential sweep: group delay follows `t(f)
 
 Nonflat spectra are invertible but the shifted columns are no longer orthogonal. At 48 kHz and `f1=20 Hz`, the ideal circulant condition number is `sqrt(24000/20) = 34.64`; high-frequency noise receives more inverse amplification than low-frequency noise. This does not establish an SNR improvement, nonlinear-distortion separation, sufficient 0.75 s physical support, or a cure for changing playback/record timing. Small quantized-WAV tests cover one/three periods, exact channel shifts and period identity, wrap continuation, spectral slope, and full-support FIR recovery.
 
+## Playback bandpass (loudspeaker protection)
+
+`gen <method> --hp 30 [--lp 20000] [--bp-order 4]` filters only what is played, with a causal Butterworth highpass and/or lowpass (order per edge). Deconvolution still divides by the **unfiltered** sweep, so the estimate is `h*b`, the RIR including the bandpass. The inverse stays as well-conditioned as before: out of band you get the noise floor, not amplified noise. Dividing by the filtered sweep instead would blow up wherever `|B|` is small. For the same reason `b` cannot be removed afterwards. The RIR is valid only in the passband. The filtered signal is renormalised to the same peak (`gain`), and the reference shares that scale, so there is no hidden gain change. Settings go into the JSON as `bandpass`; JSON files without it decode exactly as before.
+
+- `cyclic` / `perfect`: the filter is applied as its exact periodic steady state (frequency response at the FFT bins), so no extra settling time is needed.
+- `ess`: the filter tail rings into the `ir_len` gap after each sweep.
+- `noise`: not supported yet (the block-wise generator would need filter state carried across blocks).
+
+The filter is deliberately causal (minimum-phase). Linear-phase pre-ringing would wrap into the end of the previous loudspeaker's cyclic slot. Its tail counts against `ir_len` like any other part of the response. For 4th-order highpasses at 48 kHz, the energy is down 60 dB / 80 dB after 75 / 126 ms (20 Hz), 40 / 65 ms (40 Hz) and 31 / 44 ms (60 Hz). Tests (`python mimo_rir.py test`, `test_cyclic`) check `ess`, `perfect` and exponential `cyclic` with a bandpass against `h*b`, including this cyclic slot leak.
+
 ## Reaper
 
 1. Import the 128-channel WAV at position 0 on a track set to 128 channels; route track channels 1–128 to hardware outputs 1–128.

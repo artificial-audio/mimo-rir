@@ -82,6 +82,51 @@ class CyclicTest(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     mimo.gen_cyclic_sweeps(out)
 
+    def test_bandpass_round_trip(self):
+        """Bandpass on playback only: deconvolution returns h*b, including b's cyclic slot leak."""
+        from scipy.signal import butter, sosfilt
+        rng = np.random.default_rng(7)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = str(Path(tmp) / 'bandpass')
+            meta = mimo.gen_cyclic_sweeps(out, speakers=4, ir_len=.025, fs=8000, periods=1,
+                                          waveform='exponential', hp=200.)
+            self.assertEqual(meta['bandpass'], dict(hp=200., lp=None, order=4))
+            self.assertEqual(json.loads(Path(out + '.json').read_text()), meta)
+            x, fs = sf.read(out + '.wav', always_2d=True)
+            self.assertLessEqual(np.max(np.abs(x)), meta['gain'] + 1.2e-7)
+            L, N, start = meta['ir_len'], 4 * meta['ir_len'], meta['pre_roll']
+            one = x[start:start + N]
+            for m in range(4):
+                np.testing.assert_array_equal(one[:, m], np.roll(one[:, 0], m * L))
+            np.testing.assert_array_equal(x[start - 8:start], one[-8:])
+            # Played spectrum = unfiltered spectrum * |B|: about -48 dB at 50 Hz, flat at 2 kHz.
+            sos = butter(4, 200., 'highpass', fs=fs, output='sos')
+            ratio = abs(np.fft.rfft(one[:, 0])) / abs(np.fft.rfft(mimo.periodic_sweep(meta)))
+            freq = np.fft.rfftfreq(N, 1 / fs)
+            r50, r2k = ratio[np.argmin(abs(freq - 50))], ratio[np.argmin(abs(freq - 2000))]
+            self.assertLess(r50 / r2k, 10 ** (-40 / 20))
+            h = rng.standard_normal((2, 4, L)) * np.exp(-np.arange(L) / 40)
+            h[:, :, -1] = .5  # full support: b's tail must wrap into the next slot, as modelled below
+            y = np.stack([sum(oaconvolve(x[:, m], h[k, m]) for m in range(4)) for k in range(2)], axis=1)
+            hbN = sosfilt(sos, np.pad(h, ((0, 0), (0, 0), (0, 3 * L))))
+            target = sum(np.roll(hbN[:, m], m * L, axis=-1) for m in range(4)).reshape(2, 4, L)
+            err = np.linalg.norm(mimo.deconv(meta, y) - target) / np.linalg.norm(target)
+            self.assertLess(err, 1e-5)
+            print(f'exponential cyclic + 200 Hz highpass: relative error {err:.2e}')
+
+    def test_bandpass_bad_arguments_do_not_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = str(Path(tmp) / 'invalid')
+            for kwargs in [dict(hp=0.), dict(hp=4000.), dict(lp=float('nan')),
+                           dict(hp=1000., lp=500.), dict(hp=100., bp_order=0)]:
+                with self.assertRaises(ValueError):
+                    mimo.gen_cyclic_sweeps(out, speakers=4, ir_len=.025, fs=8000, **kwargs)
+            self.assertFalse(Path(out + '.wav').exists())
+            meta = dict(method='noise', fs=8000, speakers=2, ir_len=100, gain=.5, dur=8000, seed=0,
+                        bandpass=dict(hp=100., lp=None, order=4))
+            with self.assertRaisesRegex(ValueError, 'noise'):
+                mimo.gen(meta, out)
+
     def test_bad_arguments_do_not_write(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = str(Path(tmp) / 'invalid')

@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 from scipy.fft import irfft, next_fast_len, rfft
+from scipy.signal import butter, sosfilt, sosfreqz
 
 
 def ess(n, fs, f1=20.0, fade=0.01):
@@ -64,6 +65,52 @@ def periodic_sweep(meta):
     return x / np.abs(x).max()
 
 
+def check_bandpass(meta):
+    bp = meta.get('bandpass')
+    if not bp:
+        return
+    if meta['method'] == 'noise':
+        raise ValueError('bandpass is not supported for noise')
+    hp, lp, nyq = bp.get('hp'), bp.get('lp'), meta['fs'] / 2
+    if hp is None and lp is None:
+        raise ValueError('bandpass needs hp and/or lp')
+    for f in (hp, lp):
+        if f is not None and not (np.isfinite(f) and 0 < f < nyq):
+            raise ValueError('bandpass edges must be between zero and Nyquist')
+    if hp is not None and lp is not None and not hp < lp:
+        raise ValueError('bandpass needs hp < lp')
+    if not (isinstance(bp.get('order'), (int, np.integer)) and bp['order'] > 0):
+        raise ValueError('bandpass order must be a positive integer')
+
+
+def bandpass(meta, x, circular):
+    """(played, reference): x through the playback bandpass, and x unfiltered, same scale.
+
+    Deconvolving against the reference yields h*b: the bandpass becomes part of the RIR,
+    while the inverse stays as well-conditioned as the unfiltered sweep's. Causal Butterworth
+    only: linear-phase pre-ringing would wrap into the previous loudspeaker's cyclic slot.
+    """
+    bp = meta.get('bandpass')
+    if not bp:
+        return x, x
+    fs, order = meta['fs'], bp['order']
+    sos = np.vstack([butter(order, f, kind, fs=fs, output='sos')
+                     for f, kind in ((bp.get('hp'), 'highpass'), (bp.get('lp'), 'lowpass')) if f is not None])
+    if circular:  # periodic steady state is exactly the frequency response at the FFT bins
+        _, H = sosfreqz(sos, np.fft.rfftfreq(len(x), 1 / fs), fs=fs)
+        y = irfft(rfft(x) * H, len(x))
+    else:
+        y = sosfilt(sos, x)
+    c = np.abs(y).max()  # keep the played peak at gain; the reference shares the scale
+    return y / c, x / c
+
+
+def ess_slot(meta):
+    """(played, reference) for one ESS slot of sweep_len + ir_len samples; filter tail runs into the gap."""
+    s = np.pad(ess(meta['sweep_len'], meta['fs'], meta['f1']), (0, meta['ir_len']))
+    return bandpass(meta, s, circular=False)
+
+
 def n_samples(meta):
     """Excitation length; the WAV adds ir_len samples of silence after it."""
     M, L = meta['speakers'], meta['ir_len']
@@ -79,14 +126,15 @@ def excite(meta, a, b):
     M, L, fs = meta['speakers'], meta['ir_len'], meta['fs']
     t = np.arange(a, b)
     if meta['method'] == 'ess':
-        s = ess(meta['sweep_len'], fs, meta['f1'])
-        slot, i = t // (len(s) + L), t % (len(s) + L)
-        on = (i < len(s)) & (slot < M)
+        s = ess_slot(meta)[0]  # sweep + ir_len gap (zeros unless a bandpass tail rings into it)
+        slot, i = t // len(s), t % len(s)
+        on = slot < M
         x = np.zeros((b - a, M))
         x[on.nonzero()[0], slot[on]] = s[i[on]]
     elif meta['method'] in ('perfect', 'cyclic'):
         phase = t - meta.get('pre_roll', 0)
-        x = periodic_sweep(meta)[(phase[:, None] - L * np.arange(M)) % (M * L)]
+        played = bandpass(meta, periodic_sweep(meta), circular=True)[0]
+        x = played[(phase[:, None] - L * np.arange(M)) % (M * L)]
         if meta['method'] == 'cyclic':
             fade = meta['fade']
             ramp_in = np.clip(t / (fade - 1), 0, 1)
@@ -100,6 +148,7 @@ def excite(meta, a, b):
 
 
 def gen(meta, out):
+    check_bandpass(meta)
     n, fs = n_samples(meta), meta['fs']
     # RF64: 128 channels pass the 4 GB WAV limit within a few minutes
     with sf.SoundFile(out + '.wav', 'w', fs, meta['speakers'], 'PCM_24', format='RF64') as f:
@@ -112,8 +161,10 @@ def gen(meta, out):
 
 
 def gen_cyclic_sweeps(out, *, speakers=128, ir_len=0.75, fs=48000, gain=0.5, periods=1,
-                      waveform='linear', f1=20.0):
+                      waveform='linear', f1=20.0, hp=None, lp=None, bp_order=4):
     """Write shifted cyclic sweeps + JSON. ir_len is RIR support/spacing in seconds.
+
+    hp/lp (Hz) add a causal Butterworth bandpass to the played signal only; it ends up in h.
 
     All speakers play simultaneously. One measured period lasts speakers*ir_len;
     a 10 ms fade-in plus one RIR-length warm-up establishes the periodic state.
@@ -138,6 +189,8 @@ def gen_cyclic_sweeps(out, *, speakers=128, ir_len=0.75, fs=48000, gain=0.5, per
                 periods=periods, pre_roll=L + fade, fade=fade)
     if waveform == 'exponential':
         meta.update(waveform=waveform, f1=f1)
+    if hp is not None or lp is not None:
+        meta.update(bandpass=dict(hp=hp, lp=lp, order=bp_order))
     gen(meta, out)
     print(f"All {speakers} speakers simultaneous; spacing {L/fs:.6g} s; "
           f"{periods} measured period(s) of {speakers*L/fs:.6g} s; "
@@ -154,9 +207,9 @@ def deconv(meta, y):
             raise ValueError(f'cyclic recording is short: {len(y)} samples; need {required}')
     y = np.pad(y, ((0, max(0, n_samples(meta) + L - len(y))), (0, 0)))
     if meta['method'] == 'ess':
-        s = ess(meta['sweep_len'], fs, meta['f1'])
-        S, nfft = len(s) + L, next_fast_len(2 * len(s) + L)
-        X = rfft(s, nfft)
+        ref = ess_slot(meta)[1]  # unfiltered sweep: a bandpass stays in h instead of being inverted
+        S, nfft = len(ref), next_fast_len(2 * len(ref) - L)
+        X = rfft(ref, nfft)
         # ponytail: fixed Tikhonov inverse; band-limit to [f1, fs/2] if the out-of-band noise bothers
         inv = X.conj() / (np.abs(X) ** 2 + 1e-8 * np.abs(X).max() ** 2)
         h = np.stack([irfft(rfft(y[m * S:(m + 1) * S], nfft, axis=0) * inv[:, None], nfft, axis=0)[:L] for m in range(M)])
@@ -168,7 +221,8 @@ def deconv(meta, y):
             Y = y[start:start + P * N].reshape(P, N, -1).mean(0)
         else:
             Y = y[N:P * N].reshape(P - 1, N, -1).mean(0)  # legacy: discard first period
-        d = irfft(rfft(Y, axis=0) / rfft(periodic_sweep(meta))[:, None], N, axis=0)
+        ref = bandpass(meta, periodic_sweep(meta), circular=True)[1]
+        d = irfft(rfft(Y, axis=0) / rfft(ref)[:, None], N, axis=0)
         return d.reshape(M, L, -1).transpose(2, 0, 1) / g  # tails longer than L leak into speaker m+1
     # noise: block-wise cross-correlation, normalised by each channel's energy
     C, n = fs, meta['dur']
@@ -187,15 +241,25 @@ def test():
     rng = np.random.default_rng(0)
     fs, M, K, L = 8000, 4, 2, 200
     h = rng.standard_normal((K, M, L)) * np.exp(-np.arange(L) / 40)
-    for extra, tol in [(dict(method='ess', sweep_len=fs, f1=20.0), 0.05),
-                       (dict(method='perfect', periods=3), 1e-6),
-                       (dict(method='noise', dur=30 * fs, seed=1), 0.15)]:
+    bp = dict(bandpass=dict(hp=300.0, lp=3000.0, order=4))
+    sos = np.vstack([butter(4, 300.0, 'highpass', fs=fs, output='sos'), butter(4, 3000.0, 'lowpass', fs=fs, output='sos')])
+    hb = sosfilt(sos, h)  # bandpass on playback -> deconvolution returns h*b
+    # perfect: the tail of h*b beyond L wraps into the next loudspeaker's slot; model it exactly
+    hbN = sosfilt(sos, np.pad(h, ((0, 0), (0, 0), (0, (M - 1) * L))))
+    hb_cyc = sum(np.roll(hbN[:, m], m * L, axis=-1) for m in range(M)).reshape(K, M, L)
+    for extra, target, tol in [(dict(method='ess', sweep_len=fs, f1=20.0), h, 0.05),
+                               (dict(method='perfect', periods=3), h, 1e-6),
+                               (dict(method='noise', dur=30 * fs, seed=1), h, 0.15),
+                               (dict(method='ess', sweep_len=fs, f1=20.0, **bp), hb, 0.05),
+                               (dict(method='perfect', periods=3, **bp), hb_cyc, 1e-6)]:
         meta = dict(fs=fs, speakers=M, ir_len=L, gain=0.5, **extra)
+        check_bandpass(meta)
         n = n_samples(meta)
         x = excite(meta, 0, n)
+        assert np.abs(x).max() <= meta['gain'] + 1e-12
         y = np.stack([sum(oaconvolve(x[:, m], h[k, m])[:n + L] for m in range(M)) for k in range(K)], 1)
-        err = np.linalg.norm(deconv(meta, y) - h) / np.linalg.norm(h)
-        print(f"{meta['method']:8s} rel. error {err:.2e}")
+        err = np.linalg.norm(deconv(meta, y) - target) / np.linalg.norm(target)
+        print(f"{meta['method']:8s}{' +bandpass' if 'bandpass' in meta else '          '} rel. error {err:.2e}")
         assert err < tol, meta['method']
     print('ok')
 
@@ -216,6 +280,9 @@ if __name__ == '__main__':
     g.add_argument('--periods', type=int, default=None, help='cyclic: measured periods (default 1); perfect: total periods (default 4, first discarded)')
     g.add_argument('--dur', type=float, default=60.0, help='s (noise)')
     g.add_argument('--seed', type=int, default=0, help='noise')
+    g.add_argument('--hp', type=float, default=None, help='Hz, highpass on playback only; stays in the measured RIR')
+    g.add_argument('--lp', type=float, default=None, help='Hz, lowpass on playback only; stays in the measured RIR')
+    g.add_argument('--bp-order', type=int, default=4, help='Butterworth order per edge')
     d = sub.add_parser('deconv')
     d.add_argument('meta')
     d.add_argument('rec', help='recorded WAV, mics only')
@@ -229,7 +296,7 @@ if __name__ == '__main__':
         if a.method == 'cyclic':
             gen_cyclic_sweeps(a.out, speakers=a.speakers, ir_len=a.ir_len if a.ir_len is not None else 0.75,
                               fs=a.fs, gain=a.gain, periods=a.periods if a.periods is not None else 1,
-                              waveform=a.waveform, f1=a.f1)
+                              waveform=a.waveform, f1=a.f1, hp=a.hp, lp=a.lp, bp_order=a.bp_order)
             p.exit()
         if a.waveform != 'linear':
             p.error('--waveform exponential requires gen cyclic')
@@ -238,6 +305,8 @@ if __name__ == '__main__':
         meta |= {'ess': dict(sweep_len=round(a.sweep_len * a.fs), f1=a.f1),
                  'perfect': dict(periods=a.periods if a.periods is not None else 4),
                  'noise': dict(dur=round(a.dur * a.fs), seed=a.seed)}[a.method]
+        if a.hp is not None or a.lp is not None:
+            meta['bandpass'] = dict(hp=a.hp, lp=a.lp, order=a.bp_order)
         gen(meta, a.out)
     else:
         meta = json.load(open(a.meta))
